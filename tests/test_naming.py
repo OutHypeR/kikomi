@@ -201,3 +201,41 @@ def test_missing_permission_is_explained(bot):
     session.update(name="Luna", named=True)
     note = asyncio.run(session.sync_nickname())
     assert "Change Nickname" in note
+
+
+def test_discord_is_answered_before_the_slow_part(bot):
+    # Changing the nickname and speaking can take several seconds, but Discord
+    # shows an error if a form isn't answered within three.
+    from kikomi.naming import NameForm, NamePrompt
+
+    order = []
+
+    class SlowMe(FakeMe):
+        async def edit(self, nick):
+            order.append("nickname")
+            await super().edit(nick)
+
+    def interaction():
+        async def answered(*args, **kw):
+            order.append("answered")
+
+        async def note(text, **kw):
+            order.append(text)
+
+        return SimpleNamespace(user=person(), followup=SimpleNamespace(send=note),
+                               response=SimpleNamespace(send_message=answered, edit_message=answered))
+
+    async def run():
+        g = guild()
+        g.me = SlowMe(forbidden=True)
+        session = bot.session(g)
+        form = NameForm(session)
+        form.name_box._value = "Luna"
+        await form.on_submit(interaction())
+        assert order[:2] == ["answered", "nickname"] and "Change Nickname" in order[2]
+        order.clear()
+        prompt = NamePrompt(session)
+        await prompt.keep.callback(interaction())
+        assert order[:2] == ["answered", "nickname"] and prompt.is_finished()
+
+    asyncio.run(run())

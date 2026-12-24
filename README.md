@@ -62,6 +62,9 @@ Git ignores both, so they are never uploaded anywhere.
    DISCORD_TOKEN=paste-your-token-here
    ```
 6. Still on the **Bot** page, you can leave the three "Privileged Gateway Intents" switched off. kikomi doesn't need them.
+7. Make the bot private, so that only you can add it to a server. Otherwise anyone who comes across it can add it to
+   theirs, and you pay for the replies it gives there. On the **Installation** page, set **Install Link** to **None**
+   and save. Then go back to the **Bot** page, switch **Public Bot** off and save. (In the other order, Discord refuses.)
 
 > **Keep your token secret.** Anyone who has it can control your bot. Don't share it, post it, or commit it.
 > If it ever leaks, click **Reset Token** straight away; the old one stops working.
@@ -85,7 +88,8 @@ Discord can take a few minutes to show a new bot's slash commands. To see them s
 ### 6. Choose the AI that writes the replies
 
 - **Claude** (the default): create an API key in the [Anthropic Console](https://console.anthropic.com)
-  and paste it into `.env` after `ANTHROPIC_API_KEY=`. This is a paid service, charged per use.
+  and paste it into `.env` after `ANTHROPIC_API_KEY=`. This is a paid service, charged per use. The Console lets you
+  set a monthly spend limit.
 - **A free model on your own computer**: install [Ollama](https://ollama.com), run `ollama pull llama3.1:8b`,
   then change the `llm` section of `config.yaml` to:
   ```yaml
@@ -139,9 +143,11 @@ Run `/setup` again whenever you want to change them. The voice is chosen separat
 
 Join a voice channel and run **/join**. Everyone who wants to be heard runs **/optin** once per server.
 In the default `wake` mode, say its name ("Hey Nova, ..."). After it answers you, you can keep talking
-for a little while without saying the name again. Talking over it makes it stop and listen.
+for a little while without saying the name again. Talk over it and it stops to listen. If that was only a cough,
+it carries on where it was.
 
-You can also @mention the bot in any text channel to chat in text.
+You can also @mention the bot in any text channel to chat in text. It answers up to six messages a minute from each
+person (`text_chat.mentions_per_minute` in `config.yaml`), so one person can't run up your AI bill.
 
 | Command | What it does |
 |---|---|
@@ -224,8 +230,9 @@ kikomi is multilingual out of the box:
 Tips:
 
 - **Only pick the languages people actually speak.** Every extra language is one more thing a short, unclear
-  phrase could be mistaken for. `/setup` offers the 25 most common; `stt.languages` in `config.yaml` sets the
-  default for new servers and accepts any of the ~99 (as codes like `en`, `zh`, `ja`).
+  phrase could be mistaken for. `/setup` offers the 25 most common. For any of the others, add its code to
+  `stt.languages` in `config.yaml` (like `cs` for Czech) and `/setup` offers that too. The languages listed there
+  are also what new servers start with.
 - **Want a native accent?** Pick a voice made for that language with `/voice` (search "japanese", "taiwan",
   "spanish"...). Multilingual voices sound natural in many languages but are strongest in English.
 - **Wake words in other scripts:** speech recognition writes names in the language being spoken, so "Nova"
@@ -255,13 +262,15 @@ Everything is in [`config.example.yaml`](config.example.yaml), with comments. Th
 - `listening.volume_threshold`: raise it if background noise sets the bot off, lower it if quiet voices get missed.
 - `listening.silence_ms`: how long a pause ends a sentence.
 - `llm.effort`: `low` keeps Claude's voice replies quick.
+- `llm.timeout_s`: how long to wait for an AI that has gone quiet. Raise it if a local model needs longer to load.
 
 ## Privacy
 
 This bot records people, so please run it responsibly:
 
 - By default it **only processes the voice of people who ran `/optin`**. Everyone else's audio is discarded
-  as soon as it arrives. The only thing it stores is the list of opted-in user IDs (`data/consent.json`).
+  as soon as it arrives. The only thing it stores is the user IDs of who opted in and who opted out
+  (`data/consent.json`). With `privacy.require_opt_in: false` it hears everyone who hasn't run `/optout`.
 - **Audio is never written to disk.** Speech is turned into text in memory and the audio is thrown away.
 - The text of what people say is sent to the language model you configured (Anthropic, or your own local model),
   and each reply is sent to the TTS service (Microsoft's Edge voices by default).

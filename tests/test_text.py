@@ -85,3 +85,18 @@ def test_splits_chinese_sentences():
     out += s.flush()
     assert out == ["會啊，我中文還行！", "你想聊什麼？",
                    "我可能會講得怪怪的。"]
+
+
+def test_a_clip_knows_how_long_it_takes_to_say():
+    import asyncio
+
+    from kikomi.tts import EdgeTTS
+
+    tts = EdgeTTS("en-US-AriaNeural", moods={"neutral": {}, "excited": {"speed": 1.25, "pitch": 1.0}})
+
+    async def two_and_a_half_seconds(text, voice):
+        return bytes(15000)
+
+    tts._speak = two_and_a_half_seconds
+    assert asyncio.run(tts.synth("Hello there.")).seconds == 2.5
+    assert asyncio.run(tts.synth("Hello there!", "excited")).seconds == 2.0

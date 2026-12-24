@@ -11,7 +11,7 @@ import discord
 
 from .config import list_characters, load_character
 from .naming import NameForm, default_name
-from .servers import COMMON_LANGUAGES, language_name
+from .servers import language_name, menu_languages
 
 if TYPE_CHECKING:
     from .session import GuildSession
@@ -62,9 +62,7 @@ class SetupMenu(discord.ui.View):
         self.languages: List[str] = list(s.languages)
         self.mode, self.character, self.transcripts = s.mode, s.character, s.transcripts
 
-        # Offer the common languages, plus any already chosen in config.yaml that aren't among them.
-        codes = list(COMMON_LANGUAGES) + [c for c in s.languages if c not in COMMON_LANGUAGES]
-        codes = codes[:25]  # Discord's limit for one menu
+        codes = menu_languages([*s.languages, *session.bot.cfg["stt"]["languages"]])
         languages = discord.ui.Select(
             placeholder="Languages people speak here", min_values=1, max_values=len(codes), row=0,
             options=[discord.SelectOption(label=language_name(c), value=c, default=c in s.languages) for c in codes],
@@ -121,7 +119,9 @@ class SetupMenu(discord.ui.View):
     async def save(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.session.update(languages=self.languages, mode=self.mode, character=self.character,
                             transcripts=self.transcripts, set_up=True)
-        note = await self.session.sync_nickname()  # in case the character changed
         self.stop()
-        text = f"**Saved.** kikomi's settings for this server:\n{summary(self.session)}"
-        await interaction.response.edit_message(content=f"{text}\n{note}" if note else text, view=None)
+        await interaction.response.edit_message(
+            content=f"**Saved.** kikomi's settings for this server:\n{summary(self.session)}", view=None)
+        note = await self.session.sync_nickname()  # in case the character changed
+        if note:
+            await interaction.followup.send(note, ephemeral=True)

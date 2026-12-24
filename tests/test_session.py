@@ -25,28 +25,38 @@ class FakeTTS:
 
 
 class FakeSpeaker:
+    """Says everything instantly. (See test_talking.py for one that takes time.)"""
+
+    talking, nearly_done = False, True
+
     def __init__(self):
         self.played, self.spoken, self.stopped = [], [], False
 
-    busy = property(lambda self: bool(self.played) and not self.stopped)
-
-    def say(self, clip, text):
+    def say(self, clip, sentence=""):
         self.played.append(clip.audio.decode())
         self.moods = getattr(self, "moods", []) + [clip.filters]
-        self.spoken.append(text)
+        self.spoken.append(sentence)
 
     def stop(self):
         self.stopped = True
 
+    def nothing(self):
+        pass
+
+    hold = carry_on = close = nothing
+
     async def wait_idle(self):
         pass
+
+    wait_until_heard = wait_idle
 
 
 def make_session(llm):
     from kikomi.servers import ServerStore
 
     cfg = {**DEFAULTS, "privacy": {"require_opt_in": True, "post_transcripts": False}}
-    bot = SimpleNamespace(cfg=cfg, llm=llm, servers=ServerStore(None, cfg))
+    bot = SimpleNamespace(cfg=cfg, llm=llm, servers=ServerStore(None, cfg),
+                          consent=SimpleNamespace(allowed=lambda guild_id, user_id: True))
     s = GuildSession(bot, SimpleNamespace(id=1, name="test", get_member=lambda uid: None))
     s.tts = FakeTTS()
     s.character = Character(key="nova", name="Nova", persona="You are Nova.", wake_words=["nova"],
@@ -88,27 +98,6 @@ def test_long_followup_that_started_in_time_counts():
     s.listen_cfg = {**s.listen_cfg, "followup_seconds": 20}
     s._last_reply_to, s._last_reply_at = {5}, 1000.0
     assert s._should_answer(5, "Oh, I didn't complete the pantheon", 1017.0)
-
-
-def test_interrupt_cancels_and_keeps_what_was_said():
-    llm = FakeLLM(["Okay so here is a long answer. ", "It keeps going on and on. ", "Forever and ever. "], delay=0.05)
-    s = make_session(llm)
-
-    async def run():
-        s.conversation.hear("Ana", "nova tell me something")
-        s._last_reply_to = {7}
-        s._start_reply()
-        await asyncio.sleep(0.08)  # first sentence out
-        s._on_speech_start(7)
-        try:
-            await s._reply_task
-        except asyncio.CancelledError:
-            pass
-
-    asyncio.run(run())
-    assert s.speaker.stopped
-    assert s.conversation.history[-1]["content"].endswith("[cut off]")
-    assert "Forever" not in s.conversation.history[-1]["content"]
 
 
 def test_bot_builds_and_registers_commands(monkeypatch):
@@ -208,6 +197,7 @@ def test_moods_follow_the_tags_and_stay_out_of_the_transcript():
 
 def test_unaddressed_lines_are_marked_overheard():
     s = make_session(FakeLLM(["[neutral] Sure."]))
+    s.vc = SimpleNamespace(channel=SimpleNamespace(members=[]))  # it's in a voice channel
 
     async def run():
         from kikomi.listener import Utterance
@@ -299,7 +289,7 @@ def test_greeting_can_be_answered_without_the_name():
     class FakeChannel:
         name = "vc"
         async def connect(self, **kw):
-            return SimpleNamespace(listen=lambda sink: None, is_connected=lambda: True,
+            return SimpleNamespace(listen=lambda sink, after=None: None, is_connected=lambda: True,
                                    channel=SimpleNamespace(id=9, name="vc"))
 
     async def fake_speak(text, mood="happy"):
@@ -336,6 +326,11 @@ def test_leave_explains_a_leftover_from_a_sudden_stop(monkeypatch):
     asyncio.run(leave.callback(interaction))
     assert left == [None] and "within about 30 seconds" in replies[-1]
 
+    # A connection that was lost may come back by itself, so that needs leaving too.
+    bot.sessions[1] = SimpleNamespace(vc=object(), connected=False, leave=lambda: asyncio.sleep(0, left.append("vc")))
+    asyncio.run(leave.callback(interaction))
+    assert left == [None, "vc"] and replies[-1] == "Bye for now!"
+
 
 def test_stop_request_shuts_down_properly(monkeypatch, tmp_path):
     # `python -m kikomi --stop` creates the stop file; the bot then leaves voice
@@ -358,3 +353,166 @@ def test_stop_request_shuts_down_properly(monkeypatch, tmp_path):
     stop_file.touch()
     asyncio.run(asyncio.wait_for(bot._watch_for_stop(), 5))
     assert closed == [True] and not stop_file.exists()
+
+
+# ---- /join, /optout and @mentions --------------------------------------------
+
+
+def make_bot(monkeypatch, tmp_path, **settings):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    import kikomi.bot as botmod
+    from kikomi.config import load_config
+
+    monkeypatch.setattr(botmod, "ROOT", tmp_path)  # opt-ins and server settings go here
+    cfg = load_config(tmp_path / "no-config.yaml")
+    return botmod.KikomiBot({**cfg, **settings})
+
+
+class FakeChannel:
+    """A voice channel, and what the bot may do in it."""
+
+    id, name, mention, user_limit = 9, "vc", "#vc", 0
+
+    def __init__(self, error=None, members=(), user_limit=0, **denied):
+        self.error, self.members, self.user_limit = error, list(members), user_limit
+        allowed = dict(view_channel=True, connect=True, speak=True, move_members=False)
+        self.permissions = SimpleNamespace(**{**allowed, **denied})
+
+    def permissions_for(self, member):
+        return self.permissions
+
+    async def connect(self, **kw):
+        raise self.error
+
+
+def join(bot, channel, command="join", timed_out=False):
+    """Run /join in this channel, and return what the bot says."""
+    said = []
+
+    async def say(text, **kw):
+        said.append(text)
+
+    me = SimpleNamespace(is_timed_out=lambda: timed_out)
+    guild = SimpleNamespace(id=1, name="test", me=me, get_member=lambda uid: None)
+    i = SimpleNamespace(guild=guild, guild_id=1, user=SimpleNamespace(id=5, voice=SimpleNamespace(channel=channel)),
+                        response=SimpleNamespace(send_message=say, defer=lambda **kw: asyncio.sleep(0)),
+                        followup=SimpleNamespace(send=say))
+    cmd = next(c for c in bot.tree.get_commands() if c.name == command)
+    asyncio.run(cmd.callback(i))
+    return said
+
+
+def test_join_says_what_is_wrong(monkeypatch, tmp_path):
+    bot = make_bot(monkeypatch, tmp_path)
+    for command in ("join", "rejoin"):
+        # Without Connect, Discord never counts Speak as allowed, so that may well be fine.
+        assert join(bot, FakeChannel(connect=False, speak=False), command) == [
+            "I'm not allowed to use #vc. Give me **Connect** there (and **Speak**, if that's off too), then try again."]
+        [said] = join(bot, FakeChannel(view_channel=False, connect=False, speak=False), command)
+        assert "Give me **View Channel** there (and **Connect** and **Speak**, if they're off too)" in said
+        assert join(bot, FakeChannel(speak=False), command) == [
+            "I'm not allowed to use #vc. Give me **Speak** there, then try again."]
+        [said] = join(bot, FakeChannel(connect=False, speak=False), command, timed_out=True)
+        assert "time-out" in said and "Give me" not in said
+        assert join(bot, FakeChannel(user_limit=2, members=["Ana", "Ben"]), command) == ["#vc is full."]
+        [said] = join(bot, FakeChannel(asyncio.TimeoutError()), command)  # an error without a message
+        assert "took too long" in said
+        [said] = join(bot, FakeChannel(RuntimeError("Already connected to a voice channel.")), command)
+        assert said.endswith("Already connected to a voice channel.")
+    # A full channel is fine if the bot may move people: Discord lets it in.
+    [said] = join(bot, FakeChannel(RuntimeError("got as far as connecting"), user_limit=1, members=["Ana"],
+                                   move_members=True))
+    assert "got as far as connecting" in said
+
+
+def test_optout_and_listen_off_reach_the_session(monkeypatch, tmp_path):
+    bot = make_bot(monkeypatch, tmp_path)
+    cmd = {c.name: c for c in bot.tree.get_commands()}
+    i = FakeInteraction(SimpleNamespace(id=1, name="test", get_member=lambda uid: None))
+    asyncio.run(cmd["optin"].callback(i))
+    asyncio.run(cmd["optout"].callback(i))  # the bot has never been in voice here: nothing to forget
+    asyncio.run(cmd["listen"].callback(i, SimpleNamespace(value="off")))
+    forgotten = []
+    monkeypatch.setattr(bot.session(i.guild), "stop_hearing", lambda user_id=None: forgotten.append(user_id))
+    asyncio.run(cmd["optout"].callback(i))
+    asyncio.run(cmd["listen"].callback(i, SimpleNamespace(value="off")))
+    assert forgotten == [5, None] and not bot.consent.allowed(1, 5)
+
+
+def test_optout_counts_when_opt_in_is_switched_off(monkeypatch, tmp_path):
+    def command(name):
+        i = FakeInteraction(SimpleNamespace(id=1, name="test", get_member=lambda uid: None))
+        asyncio.run(next(c for c in bot.tree.get_commands() if c.name == name).callback(i))
+        return i.replies[-1]
+
+    everyone = {"require_opt_in": False, "post_transcripts": False}
+    bot = make_bot(monkeypatch, tmp_path, privacy=everyone)
+    session = bot.session(SimpleNamespace(id=1, name="test"))
+    assert session._allowed(5) and "I can hear you" in command("status")
+    command("optout")
+    assert not session._allowed(5) and session._allowed(6)
+    assert "You've opted out" in command("status")
+
+    bot = make_bot(monkeypatch, tmp_path, privacy=everyone)  # after a restart
+    assert not bot.consent.allowed(1, 5) and bot.consent.allowed(1, 6) and bot.consent.allowed(2, 5)
+    command("optin")
+    assert bot.consent.allowed(1, 5)
+    bot = make_bot(monkeypatch, tmp_path)  # with opt-in switched on again
+    assert bot.consent.allowed(1, 5) and not bot.consent.allowed(1, 6)
+    command("optout")
+    assert not bot.consent.allowed(1, 5) and "You haven't opted in" in command("status")
+
+
+def test_mention_limit():
+    from kikomi.bot import MentionLimit
+
+    now = [1000.0]
+    limit = MentionLimit(2, clock=lambda: now[0])
+    assert limit.refusal(5) is None and limit.refusal(5) is None
+    assert "Give me a minute" in limit.refusal(5)  # told once...
+    assert limit.refusal(5) == "" and limit.refusal(5) == ""  # ...and then ignored
+    assert limit.refusal(6) is None  # everyone has their own limit
+    now[0] += 61
+    assert limit.refusal(5) is None and limit.refusal(5) is None and limit.refusal(5)
+    assert all(MentionLimit(0).refusal(5) is None for _ in range(100))  # 0 = no limit
+
+
+def test_mentions_are_answered_limited_and_explained(monkeypatch, tmp_path):
+    import contextlib
+
+    from kikomi.bot import KikomiBot
+
+    bot = make_bot(monkeypatch, tmp_path, text_chat={"mentions_per_minute": 3})
+    me = SimpleNamespace(id=77)
+    monkeypatch.setattr(KikomiBot, "user", property(lambda self: me))
+    guild = SimpleNamespace(id=1, name="test", get_member=lambda uid: None)
+    replies = []
+
+    class Broken:
+        async def stream(self, system, messages):
+            raise RuntimeError("Your credit balance is too low to access the Anthropic API.")
+            yield
+
+    def mention(text="hi"):
+        async def reply(text, **kw):
+            replies.append(text)
+
+        return SimpleNamespace(author=SimpleNamespace(id=5, bot=False, display_name="Ana"), guild=guild, mentions=[me],
+                               content=f"<@77> {text}", reply=reply,
+                               channel=SimpleNamespace(typing=contextlib.nullcontext))
+
+    async def run(times=1):
+        await asyncio.gather(*[bot.on_message(mention()) for _ in range(times)])
+
+    bot.llm = FakeLLM(["[happy] Hi Ana!"])
+    asyncio.run(run())
+    assert replies == ["Hi Ana!"]
+    bot.llm = FakeLLM([])  # the AI declined
+    asyncio.run(run())
+    assert "don't have an answer" in replies[-1]
+    bot.llm = Broken()
+    asyncio.run(run())
+    assert replies[-1] == "Sorry, my brain glitched: the AI account has run out of credit."
+    bot.llm = FakeLLM(["More!"])
+    asyncio.run(run(times=20))
+    assert len(replies) == 4 and "Give me a minute" in replies[-1] and bot.llm.calls == []

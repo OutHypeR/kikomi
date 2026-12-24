@@ -13,6 +13,7 @@ bot can start speaking before the whole reply is written.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import AsyncIterator, Dict, List, Optional, Protocol
@@ -30,6 +31,49 @@ class LLM(Protocol):
     def stream(self, system: str, messages: List[Message]) -> AsyncIterator[str]: ...
 
 
+async def with_time_limit(reply: AsyncIterator[str], seconds: Optional[float]) -> AsyncIterator[str]:
+    """Pass a reply on piece by piece, but give up (asyncio.TimeoutError) if
+    the next piece takes longer than ``seconds``. Without this, an AI server
+    that stops responding would leave the bot, and everyone waiting for it, stuck."""
+    try:
+        while True:
+            try:
+                piece = await asyncio.wait_for(reply.__anext__(), seconds or None)
+            except StopAsyncIteration:
+                return
+            yield piece
+    finally:
+        await reply.aclose()  # type: ignore[attr-defined]
+
+
+def explain(error: BaseException) -> str:
+    """Why the AI couldn't answer, in words that are fine to show in a chat:
+    no keys, addresses or account details. The log has the full error."""
+    status = getattr(error, "status_code", None)
+    kind, details = type(error).__name__, str(error).lower()
+    if isinstance(error, asyncio.TimeoutError) or "Timeout" in kind:
+        return "the AI took too long to answer"
+    if "authentication method" in details:
+        return "no API key is set for the AI"
+    if status == 401:
+        return "the AI service didn't accept the API key"
+    if status == 402 or "credit balance" in details or "insufficient_quota" in details:
+        return "the AI account has run out of credit"
+    if "usage limits" in details:
+        return "the AI account has reached its spending limit"
+    if status == 403:
+        return "the API key isn't allowed to use this AI model"
+    if status == 404:
+        return "the AI service doesn't have the model it was asked for"
+    if status == 429:
+        return "the AI service is getting too many requests right now"
+    if (status is not None and status >= 500) or "overloaded" in details:
+        return "the AI service is having problems"
+    if "Connection" in kind or type(error).__module__.startswith("httpx"):
+        return "the AI service can't be reached"
+    return "something went wrong with the AI"
+
+
 class AnthropicLLM:
     """Replies written by Claude."""
 
@@ -44,6 +88,8 @@ class AnthropicLLM:
 
         # The API key is read automatically from ANTHROPIC_API_KEY in .env
         self.client = anthropic.AsyncAnthropic()
+        if not any(getattr(self.client, name, None) for name in ("api_key", "auth_token", "credentials")):
+            log.warning("ANTHROPIC_API_KEY is not set, so the bot can listen but not answer. Add it to .env.")
         self.model = model
         self.max_tokens = max_tokens  # upper limit on reply length
         self.effort = effort  # how hard Claude thinks first; "low" gives the quickest replies
@@ -70,8 +116,10 @@ class AnthropicLLM:
         else:
             manager = self.client.messages.stream(**kwargs)
         async with manager as stream:
-            async for text in stream.text_stream:
-                yield text
+            async for event in stream:
+                # While Claude is thinking, only events without text arrive. Pass
+                # those on as "", so it isn't mistaken for having stopped.
+                yield event.text if event.type == "text" else ""
             final = await stream.get_final_message()
         # Explain in the log if a reply was declined or cut short.
         if final.stop_reason == "refusal":
@@ -109,9 +157,9 @@ class OpenAICompatibleLLM:
         async for chunk in response:
             if not chunk.choices:
                 continue
-            text = thinking.feed(chunk.choices[0].delta.content or "")
-            if text:
-                yield text
+            # This is "" while the model is thinking. Pass that on too, so a model
+            # that thinks for a while isn't mistaken for one that has stopped.
+            yield thinking.feed(chunk.choices[0].delta.content or "")
 
 
 class ThinkFilter:

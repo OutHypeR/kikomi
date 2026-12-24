@@ -8,7 +8,7 @@ The name can be changed later from the /setup menu.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional, Tuple
 
 import discord
 
@@ -23,15 +23,20 @@ def default_name(session: "GuildSession") -> str:
     return load_character(session.settings.character).name
 
 
-async def apply_name(session: "GuildSession", name: Optional[str]) -> Tuple[str, Optional[str]]:
+async def apply_name(session: "GuildSession", name: Optional[str],
+                     answer: Optional[Callable[[str], Awaitable[None]]] = None) -> Tuple[str, Optional[str]]:
     """Save the name for this server (None keeps the character's own name).
 
     The bot's nickname on the server changes to match, and if it's in voice it
-    introduces itself. Returns the name now in use, plus a note if the
+    introduces itself. That can take a while, and Discord shows an error if a
+    form or button isn't answered within three seconds, so ``answer`` is called
+    first, with the name now in use. Returns that name, plus a note if the
     nickname couldn't be changed."""
     old = session.character.name
     session.update(name=name or None, named=True)
     new = session.character.name
+    if answer:
+        await answer(new)
     problem = await session.sync_nickname()
     if new != old and session.connected:
         await session.speak(f"Okay! From now on, I'm {new}.", "happy")
@@ -65,10 +70,15 @@ class NameForm(discord.ui.Modal):
                 "Names can only have letters, with spaces, hyphens or apostrophes between words "
                 "(2 to 20 characters). Try again.", ephemeral=True)
             return
-        new, note = await apply_name(self.session, name)
-        await interaction.response.send_message(with_note(f"Done! I'm **{new}** on this server now.", note))
-        if self.after:
-            await self.after(new)
+
+        async def answer(new: str) -> None:
+            await interaction.response.send_message(f"Done! I'm **{new}** on this server now.")
+            if self.after:
+                await self.after(new)
+
+        _, note = await apply_name(self.session, name, answer)
+        if note:
+            await interaction.followup.send(note, ephemeral=True)
 
 
 def can_manage(interaction: discord.Interaction) -> bool:
@@ -114,10 +124,14 @@ class NamePrompt(discord.ui.View):
 
     @discord.ui.button(label="Keep the default", style=discord.ButtonStyle.secondary)
     async def keep(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        name, note = await apply_name(self.session, None)
-        await interaction.response.edit_message(
-            content=with_note(f"I'll stay **{name}**. (Change it any time with /setup.)", note), view=None)
+        async def answer(name: str) -> None:
+            await interaction.response.edit_message(
+                content=f"I'll stay **{name}**. (Change it any time with /setup.)", view=None)
+
         self.stop()
+        _, note = await apply_name(self.session, None, answer)
+        if note:
+            await interaction.followup.send(note, ephemeral=True)
 
     async def on_timeout(self) -> None:
         """Nobody answered: keep the character's own name, and don't ask again."""

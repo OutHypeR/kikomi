@@ -22,14 +22,22 @@ log = logging.getLogger(__name__)
 # noise it sometimes "hears" phrases like these that nobody said.
 # If a whole transcript is one of these, we ignore it.
 _HALLUCINATIONS = {
-    "thank you",
     "thanks for watching",
     "thank you for watching",
-    "you",
-    "bye",
     "subtitles by the amaraorg community",
     "please subscribe",
 }
+# It hears these in noise too, but people really do say them. So we only ignore
+# them when Whisper doubts it was speech at all: it gives real words a score
+# under 0.2 (0 = surely speech), and coughs, breaths and typing over 0.6.
+_OFTEN_NOISE = {"thank you", "you", "bye"}
+_DOUBTFUL = 0.4
+
+# Discord only sends sound while someone is talking, so a recording starts right
+# on the first word, and Whisper often misses a word that starts so suddenly:
+# "Nova, can you hear me?" becomes "Can you hear me?". A moment of silence in
+# front (0.3 s, at Whisper's 16,000 samples per second) prevents that.
+_QUIET = np.zeros(4_800, dtype=np.float32)
 
 
 def _normalise(text: str) -> str:
@@ -56,6 +64,15 @@ def _expose_pip_cuda_libs() -> None:
             os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
+def _gpu_precision() -> str:
+    """The number format to run Whisper in on this graphics card. float16 is the
+    usual one, but older cards (such as the GTX 10 series) can't use it; int8
+    works on those too, and is just as quick."""
+    from ctranslate2 import get_supported_compute_types
+
+    return "float16" if "float16" in get_supported_compute_types("cuda") else "int8"
+
+
 class Transcriber:
     """Turns audio into text."""
 
@@ -73,8 +90,9 @@ class Transcriber:
         if device in ("auto", "cuda"):
             _expose_pip_cuda_libs()
             try:
-                m = WhisperModel(self.model_name, device="cuda", compute_type="float16")
-                log.info("Whisper '%s' loaded on GPU", self.model_name)
+                precision = _gpu_precision()
+                m = WhisperModel(self.model_name, device="cuda", compute_type=precision)
+                log.info("Whisper '%s' loaded on GPU (%s)", self.model_name, precision)
                 return m
             except Exception as e:
                 if device == "cuda":
@@ -119,9 +137,12 @@ class Transcriber:
             condition_on_previous_text=False,  # treat each sentence on its own
         )
         # Drop pieces Whisper itself thinks are probably not speech.
-        return " ".join(
-            s.text.strip() for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)
-        ).strip()
+        kept = [s for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
+        text = " ".join(s.text.strip() for s in kept).strip()
+        said = _normalise(text)
+        if said in _HALLUCINATIONS or (said in _OFTEN_NOISE and kept[0].no_speech_prob > _DOUBTFUL):
+            return ""
+        return text
 
     def transcribe(self, audio16k: np.ndarray, hotwords: Optional[str] = None,
                    languages: Optional[List[str]] = None) -> str:
@@ -133,11 +154,12 @@ class Transcriber:
         This takes a moment and blocks while it works, so the bot runs it on a
         separate thread to stay responsive.
         """
+        audio16k = np.concatenate([_QUIET, audio16k])
         with self._lock:
             if self._model is None:
                 self._model = self._load(self.device)
             try:
-                text = self._run(audio16k, hotwords, languages)
+                return self._run(audio16k, hotwords, languages)
             except RuntimeError as e:
                 # A missing graphics card library only shows up the first time
                 # we actually transcribe something. If that happens, switch to
@@ -147,8 +169,7 @@ class Transcriber:
                 log.warning("GPU transcription failed (%s); switching Whisper to CPU", e)
                 self.device = "cpu"
                 self._model = self._load("cpu")
-                text = self._run(audio16k, hotwords, languages)
-        return "" if _normalise(text) in _HALLUCINATIONS else text
+                return self._run(audio16k, hotwords, languages)
 
 
 def known_languages() -> List[str]:

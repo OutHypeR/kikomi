@@ -18,7 +18,9 @@ the inner layer with the key belonging to whoever was speaking.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 import time
 from typing import Optional
 
@@ -34,6 +36,36 @@ except ImportError:
     davey = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
+
+KEEP_ALIVE_S = 5  # like discord.js, the most used library for Discord bots
+SMALLEST_VOICE_PACKET = 12  # bytes; that's only the part in front of the sound
+
+
+class _KeepAlive(threading.Thread):
+    """Sends Discord a tiny "still here" packet every few seconds. Without
+    those, some routers forget the connection when nobody has said anything for
+    a while, and the bot stops hearing people.
+
+    The add-on has one of these too, but it waits 5000 seconds between packets,
+    having mixed up seconds and milliseconds. And when the network is down it
+    tries again without pausing, which keeps a processor core fully busy."""
+
+    def __init__(self, voice_client: voice_recv.VoiceRecvClient) -> None:
+        super().__init__(daemon=True, name="voice-keep-alive")
+        self._voice_client = voice_client
+        self._stopped = threading.Event()
+
+    def run(self) -> None:
+        count = 0
+        while not self._stopped.wait(KEEP_ALIVE_S):
+            try:
+                self._voice_client._connection.send_packet(count.to_bytes(8, "big"))
+                count += 1
+            except Exception as e:  # not connected at the moment
+                log.debug("Couldn't send a keep-alive packet: %s", e)
+
+    def stop(self) -> None:
+        self._stopped.set()
 
 
 class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
@@ -62,8 +94,42 @@ class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
             return self._dave_decrypt(packet.ssrc, remove_outer_layer(packet))
 
         reader.decryptor.decrypt_rtp = decrypt_rtp
+
+        # Discord may send our "still here" packets back. The add-on would take
+        # them for broken voice, and log an error for each.
+        handle_packet = reader.callback
+
+        def callback(packet_data: bytes) -> None:
+            if len(packet_data) >= SMALLEST_VOICE_PACKET:
+                handle_packet(packet_data)
+
+        reader.callback = callback
+        reader.keepalive = _KeepAlive(self)
         self._reader = reader
         reader.start()
+
+    async def disconnect(self, *, force: bool = False) -> None:
+        """Leave the channel, also if the connection has been lost already."""
+        if self.guild.voice_client is not self:
+            return  # someone picked "Disconnect" in Discord's menu, and the library has tidied up
+        # When a connection is lost, this task of the library's keeps trying to
+        # get it back. It has to stop, or it would go on after we've left, and
+        # throw out our next connection.
+        reconnecting = self._connection._runner
+        if not self.is_connected():
+            if reconnecting:
+                reconnecting.cancel()
+            # Discord may have nothing to confirm if we were out of the channel
+            # already, so don't wait the usual half minute for that.
+            self._connection.timeout = 1
+        try:
+            await super().disconnect(force=force)
+        except asyncio.TimeoutError:
+            # Discord didn't confirm it. The library means to carry on then, but
+            # on Python 3.10 it stops here, with its tidying up still to do.
+            self.cleanup()
+        if reconnecting:
+            reconnecting.cancel()
 
     def _dave_decrypt(self, ssrc: int, payload: bytes) -> bytes:
         """Unlock the inner (end-to-end) layer of one chunk of someone's voice.
@@ -86,13 +152,9 @@ class DaveVoiceRecvClient(voice_recv.VoiceRecvClient):
         try:
             return session.decrypt(user_id, davey.MediaType.audio, payload)
         except Exception as e:
-            try:
-                # While encryption is being switched on, some chunks arrive
-                # unencrypted. The library tells us when that's expected.
-                if session.can_passthrough(user_id):
-                    return payload
-            except Exception:
-                pass
+            # (While encryption is being switched on, some chunks arrive
+            # unencrypted. The encryption library lets those through by itself,
+            # so anything that ends up here can't be played.)
             if "Unencrypted" in str(e):
                 # Discord clients now and then send a chunk without the inner
                 # encryption. The encryption library rightly refuses those, and

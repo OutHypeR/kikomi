@@ -50,6 +50,9 @@ class Utterance:
     user_id: int
     pcm: bytes  # the audio
     started: float  # when they started saying it (time.monotonic() seconds)
+    # True for something too short to count as "started talking": a quick "no",
+    # but also a click or a cough.
+    brief: bool = False
 
 
 class UtteranceCollector:
@@ -65,12 +68,16 @@ class UtteranceCollector:
         *,
         silence_ms: int = 800,
         min_speech_ms: int = 350,
+        min_answer_ms: int = 120,
         max_utterance_s: float = 30.0,
         volume_threshold: float = 400.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.silence_s = silence_ms / 1000  # quiet time that ends a sentence
-        self.min_speech_ms = min_speech_ms  # anything shorter is a cough or a click, not speech
+        self.min_speech_ms = min_speech_ms  # this much talking means someone has "started talking"
+        # Less than that can still be a word ("no" is about 250 ms), so it's kept
+        # and marked as brief. Anything shorter than this is a click, not speech.
+        self.min_answer_ms = min(min_answer_ms, min_speech_ms)
         self.max_ms = max_utterance_s * 1000  # cut off very long monologues
         self.threshold = volume_threshold  # how loud a chunk must be to count as speech
         self.clock = clock  # the tests swap in a fake clock
@@ -120,16 +127,19 @@ class UtteranceCollector:
                 quiet = now - s.last_voice >= self.silence_s
                 if not quiet and s.total_ms < self.max_ms:
                     continue  # still talking
-                # Too short to be real speech? Throw it away instead of transcribing it.
-                if s.voiced_ms >= self.min_speech_ms:
-                    done.append(Utterance(uid, b"".join(s.frames), s.started))
+                # Too short to be a word? Throw it away instead of transcribing it.
+                if s.voiced_ms >= self.min_answer_ms:
+                    done.append(Utterance(uid, b"".join(s.frames), s.started, brief=not s.announced))
                 self._speakers[uid] = _Speaker()  # start fresh for their next sentence
         return done
 
-    def drop(self, user_id: int) -> None:
-        """Forget anything we were collecting for this person."""
+    def drop(self, user_id: Optional[int] = None) -> None:
+        """Throw away what we were collecting from this person, or from everyone."""
         with self._lock:
-            self._speakers.pop(user_id, None)
+            if user_id is None:
+                self._speakers.clear()
+            else:
+                self._speakers.pop(user_id, None)
 
 
 class KikomiSink(voice_recv.AudioSink):
