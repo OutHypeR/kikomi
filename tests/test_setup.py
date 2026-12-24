@@ -180,3 +180,104 @@ def test_transcripts_can_go_to_a_chosen_channel(bot):
     asyncio.run(command.callback(interaction, to("voice"), None))
     asyncio.run(session._post_transcript("OutHype: hi nova", "Hey!"))
     assert len(posted["voice"]) == 2
+
+
+def test_setup_offers_the_languages_from_config_yaml(bot):
+    import discord
+
+    from kikomi.setup_menu import SetupMenu
+
+    async def offered():
+        menu = SetupMenu(bot.session(guild()), owner_id=42)
+        languages = next(i for i in menu.children if isinstance(i, discord.ui.Select) and "Languages" in i.placeholder)
+        return {option.value: option for option in languages.options}
+
+    bot.cfg["stt"] = {**bot.cfg["stt"], "languages": ["en", "cs", "ro", "he"]}
+    options = asyncio.run(offered())
+    assert len(options) == 25 and {"en", "cs", "ro", "he"} <= options.keys()
+    assert options["cs"].label == "Czech" and options["cs"].default and not options["ja"].default
+    bot.session(guild()).update(languages=["hu"])  # what this server chose, and what config.yaml says
+    options = asyncio.run(offered())
+    assert options["hu"].default and "cs" in options and not options["cs"].default
+
+
+@pytest.mark.parametrize("written, languages", [
+    ("[en, no]", ["en", "no"]),  # YAML reads that "no" as false
+    ("en", ["en"]), ("no", ["no"]), ("[]", []), ("", []),
+])
+def test_ways_to_write_the_languages_in_config_yaml(tmp_path, written, languages):
+    from kikomi.config import load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text(f"stt:\n  languages: {written}\n", encoding="utf-8")
+    assert load_config(path)["stt"]["languages"] == languages
+
+
+def test_every_language_has_a_name():
+    from kikomi.servers import language_name
+    from kikomi.stt import known_languages
+
+    assert [code for code in known_languages() if language_name(code) == code] == []
+
+
+class NoisyWhisper:
+    """Hears this in everything, and says how likely it is that nobody spoke."""
+
+    def __init__(self, text, no_speech_prob):
+        self.segment = SimpleNamespace(text=text, no_speech_prob=no_speech_prob, avg_logprob=-0.9)
+
+    def transcribe(self, audio, **kw):
+        self.audio = audio
+        return [self.segment], None
+
+
+def test_whisper_gets_a_moment_of_silence_first():
+    # Discord's recordings start right on the first word, and Whisper then drops
+    # it: "Nova, can you hear me?" came out as "Can you hear me?".
+    t = Transcriber()
+    t._model = NoisyWhisper("Nova, can you hear me?", 0.05)
+    speech = np.full(16000, 0.25, dtype=np.float32)
+    assert t.transcribe(speech, "Nova", ["en"]) == "Nova, can you hear me?"
+    lead = len(t._model.audio) - len(speech)
+    assert lead >= 0.2 * 16000 and not t._model.audio[:lead].any()
+    assert t._model.audio.dtype == np.float32 and (t._model.audio[lead:] == speech).all()
+
+
+@pytest.mark.parametrize("text, no_speech_prob, kept", [
+    (" Thank you.", 0.05, True), (" Bye!", 0.17, True), (" You", 0.1, True),
+    (" Thank you.", 0.7, False), (" You", 0.63, False),  # what coughs and typing come out as
+    (" Thanks for watching!", 0.05, False), (" Yeah.", 0.5, True),
+])
+def test_polite_words_are_kept_unless_they_were_noise(text, no_speech_prob, kept):
+    t = Transcriber()
+    t._model = NoisyWhisper(text, no_speech_prob)
+    assert t.transcribe(np.zeros(16000, dtype=np.float32), "Nova", ["en"]) == (text.strip() if kept else "")
+
+
+@pytest.mark.parametrize("supported, chosen", [
+    ({"float32", "int8", "int8_float32"}, "int8"),  # a GTX 10 series card
+    ({"float16", "float32", "int8", "int8_float16"}, "float16"),
+])
+def test_whisper_uses_what_the_graphics_card_supports(monkeypatch, supported, chosen):
+    import ctranslate2
+    import faster_whisper
+
+    loaded = []
+    monkeypatch.setattr(ctranslate2, "get_supported_compute_types", lambda device: supported)
+    monkeypatch.setattr(faster_whisper, "WhisperModel", lambda name, **kw: loaded.append(kw))
+    Transcriber()._load("auto")
+    assert loaded == [{"device": "cuda", "compute_type": chosen}]
+
+
+def test_whisper_uses_the_processor_without_a_graphics_card(monkeypatch):
+    import ctranslate2
+    import faster_whisper
+
+    def no_card(device):
+        raise RuntimeError("CUDA driver not found")
+
+    loaded = []
+    monkeypatch.setattr(ctranslate2, "get_supported_compute_types", no_card)
+    monkeypatch.setattr(faster_whisper, "WhisperModel", lambda name, **kw: loaded.append(kw))
+    Transcriber()._load("auto")
+    assert loaded == [{"device": "cpu", "compute_type": "int8"}]

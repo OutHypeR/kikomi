@@ -42,6 +42,9 @@ DEFAULT_MOODS: Dict[str, Dict[str, float]] = {
 # another language). It can speak dozens of languages.
 DEFAULT_BACKUP_VOICE = "en-US-EmmaMultilingualNeural"
 
+# Edge's sound files are 48 kbit/s throughout, so their size gives their length.
+EDGE_BYTES_PER_SECOND = 48_000 / 8
+
 
 @dataclass
 class Clip:
@@ -49,6 +52,7 @@ class Clip:
 
     audio: bytes  # the sound file (MP3)
     filters: str = ""  # FFmpeg audio filters that give it its mood, if any
+    seconds: float = 0.0  # how long it takes to say; 0 if we don't know
 
 
 def tone_filters(tone: Dict[str, float]) -> str:
@@ -114,7 +118,11 @@ class EdgeTTS:
                 raise
             log.info("%s can't say %r; using the backup voice %s", self.voice, text[:40], self.backup)
             audio = await self._speak(text, self.backup)
-        return Clip(audio, tone_filters(self.moods.get(mood) or {})) if audio else None
+        if not audio:
+            return None
+        tone = self.moods.get(mood) or {}
+        speed = float(tone.get("speed", 1.0) or 1.0)
+        return Clip(audio, tone_filters(tone), len(audio) / EDGE_BYTES_PER_SECOND / speed)
 
 
 class NoTTS:

@@ -6,8 +6,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import discord
 from discord import app_commands
@@ -15,7 +16,7 @@ from discord import app_commands
 from . import voices
 from .config import ROOT, list_characters
 from .consent import ConsentStore
-from .llm import make_llm
+from .llm import explain, make_llm
 from .servers import ServerStore
 from .session import GuildSession
 from .naming import NamePrompt, default_name
@@ -34,8 +35,9 @@ OPT_IN_NOTICE = (
     "the audio itself is never saved. Run **/optout** at any time."
 )
 OPEN_NOTICE = (
-    "I'm in the voice channel and listening to everyone here. Speech is turned "
-    "into text to reply to you, and the audio itself is never saved."
+    "I'm in the voice channel and listening to everyone here, except people who "
+    "have run **/optout**. Speech is turned into text to reply to you, and the "
+    "audio itself is never saved."
 )
 # Posted on /join until someone has run /setup on this server.
 FIRST_TIME_NOTICE = (
@@ -71,6 +73,71 @@ HELP_TEXT = """\
 You can also @mention me in any text channel to chat in text."""
 
 
+class MentionLimit:
+    """How many @mentions one person can send per minute. Every answer is a
+    request to the AI, which usually costs money, so without a limit anyone on
+    any of the bot's servers could run up the bill."""
+
+    def __init__(self, per_minute: Optional[int], clock: Callable[[], float] = time.monotonic) -> None:
+        self.per_minute = per_minute  # 0 or None means no limit
+        self.clock = clock  # the tests swap in a fake clock
+        self._answered: Dict[int, List[float]] = {}  # user ID -> when we answered them in the last minute
+        self._told: set[int] = set()  # people over the limit who know it
+
+    def refusal(self, user_id: int) -> Optional[str]:
+        """None if this person's message can be answered. If they've sent too
+        many, what to say instead: "" once they've already been told."""
+        if not self.per_minute:
+            return None
+        minute_ago = self.clock() - 60
+        for who, times in list(self._answered.items()):
+            times[:] = [t for t in times if t > minute_ago]
+            if not times:
+                del self._answered[who]
+        self._told &= self._answered.keys()
+        times = self._answered.setdefault(user_id, [])
+        if len(times) < self.per_minute:
+            times.append(self.clock())
+            self._told.discard(user_id)
+            return None
+        if user_id in self._told:
+            return ""
+        self._told.add(user_id)
+        return "That's a lot of messages! Give me a minute to catch up."
+
+
+def why_not_join(channel, me: Optional[discord.Member]) -> Optional[str]:
+    """What stops the bot joining this voice channel, if anything. We check
+    first because Discord doesn't say: it ignores the request, and joining
+    fails half a minute later without a reason."""
+    permissions_for = getattr(channel, "permissions_for", None)
+    if me is None or permissions_for is None:
+        return None
+    if me.is_timed_out():
+        return "I'm in a time-out on this server. I can join once it's over."
+    perms = permissions_for(me)
+    needed = {"View Channel": perms.view_channel, "Connect": perms.connect,
+              "Speak": perms.speak or isinstance(channel, discord.StageChannel)}  # stages have speakers instead
+    missing = [f"**{name}**" for name, allowed in needed.items() if not allowed]
+    if missing:
+        # Without the first of these, the ones after it always count as missing too.
+        first, *others = missing
+        they = "they're" if len(others) > 1 else "that's"
+        also = f" (and {' and '.join(others)}, if {they} off too)" if others else ""
+        return f"I'm not allowed to use {channel.mention}. Give me {first} there{also}, then try again."
+    if channel.user_limit and len(channel.members) >= channel.user_limit and me not in channel.members \
+            and not perms.move_members:  # people who can move others can join full channels
+        return f"{channel.mention} is full."
+    return None
+
+
+def why_join_failed(error: Exception) -> str:
+    if isinstance(error, asyncio.TimeoutError):  # it has no message of its own
+        return ("Discord took too long to connect me. Try again in a moment. If it keeps happening, "
+                "check the internet connection of the computer I'm running on.")
+    return str(error) or type(error).__name__
+
+
 class KikomiBot(discord.Client):
     def __init__(self, cfg: Dict[str, Any]) -> None:
         # The default permissions are enough: server info and who's in which
@@ -86,7 +153,8 @@ class KikomiBot(discord.Client):
         self.transcriber = Transcriber(stt["model"], stt["device"])
         # A single background worker for speech recognition, shared by all servers.
         self.stt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
-        self.consent = ConsentStore(ROOT / "data" / "consent.json")
+        self.consent = ConsentStore(ROOT / "data" / "consent.json", ask_first=cfg["privacy"]["require_opt_in"])
+        self.mention_limit = MentionLimit(cfg["text_chat"]["mentions_per_minute"])
         self.sessions: Dict[int, GuildSession] = {}  # one per server, keyed by server ID
         self._commands_synced = False  # slash commands are registered once, on the first login
         _register_commands(self)
@@ -184,13 +252,16 @@ class KikomiBot(discord.Client):
         text = message.content.replace(f"<@{self.user.id}>", "").replace(f"<@!{self.user.id}>", "").strip()
         if not text:
             return
-        session = self.session(message.guild)
-        async with message.channel.typing():  # shows "kikomi is typing…"
-            try:
-                reply = await session.text_reply(message.author.display_name, text)
-            except Exception:
-                log.exception("Text reply failed")
-                reply = "Sorry, my brain glitched. Try again in a moment?"
+        reply = self.mention_limit.refusal(message.author.id)
+        if reply is None:
+            session = self.session(message.guild)
+            async with message.channel.typing():  # shows "kikomi is typing…"
+                try:
+                    reply = await session.text_reply(message.author.display_name, text)
+                    reply = reply or "Sorry, I don't have an answer for that one."
+                except Exception as e:
+                    log.exception("Text reply failed")
+                    reply = f"Sorry, my brain glitched: {explain(e)}."
         if reply:
             await message.reply(reply[:2000], mention_author=False, allowed_mentions=discord.AllowedMentions.none())
 
@@ -231,6 +302,10 @@ def _register_commands(bot: KikomiBot) -> None:
         if not channel:
             await interaction.response.send_message("Join a voice channel first, then run /join.", ephemeral=True)
             return
+        problem = why_not_join(channel, getattr(interaction.guild, "me", None))
+        if problem:
+            await interaction.response.send_message(problem, ephemeral=True)
+            return
         # Joining can take a few seconds. This tells Discord we're working on
         # it, so the command doesn't time out.
         await interaction.response.defer(thinking=True)
@@ -239,7 +314,7 @@ def _register_commands(bot: KikomiBot) -> None:
             await session.join(channel, invited_by=interaction.user.id)
         except Exception as e:
             log.exception("Couldn't join voice")
-            await interaction.followup.send(f"Couldn't join the voice channel: {e}")
+            await interaction.followup.send(f"I couldn't join the voice channel. {why_join_failed(e)}")
             return
         notice = OPT_IN_NOTICE if bot.cfg["privacy"]["require_opt_in"] else OPEN_NOTICE
         mode = "say my name to talk to me" if session.mode == "wake" else "I'll answer anything I hear"
@@ -267,20 +342,24 @@ def _register_commands(bot: KikomiBot) -> None:
         if not channel:
             await interaction.response.send_message("Join a voice channel first, then run /rejoin.", ephemeral=True)
             return
+        problem = why_not_join(channel, getattr(interaction.guild, "me", None))
+        if problem:
+            await interaction.response.send_message(problem, ephemeral=True)
+            return
         await interaction.response.defer(thinking=True)
         try:
             await session.rejoin(channel)
         except Exception as e:
             log.exception("Couldn't rejoin voice")
-            await interaction.followup.send(f"Couldn't rejoin the voice channel: {e}")
+            await interaction.followup.send(f"I couldn't rejoin the voice channel. {why_join_failed(e)}")
             return
         await interaction.followup.send("Back! Fresh connection, same conversation.")
 
     @tree.command(description="Leave the voice channel")
     @app_commands.guild_only()
     async def leave(interaction: discord.Interaction) -> None:
-        session = connected_session(interaction)
-        if session:
+        session = bot.sessions.get(interaction.guild_id)
+        if session and session.vc:  # also if the connection was lost, or it might come back by itself
             await session.leave()
             await interaction.response.send_message("Bye for now!")
             return
@@ -315,6 +394,7 @@ def _register_commands(bot: KikomiBot) -> None:
         if session.listening:
             await interaction.response.send_message("I'm listening again.")
         else:
+            session.stop_hearing()  # including what anyone is in the middle of saying
             await interaction.response.send_message(
                 "I've stopped listening. Nothing anyone says is heard until someone runs /listen on.")
 
@@ -334,6 +414,9 @@ def _register_commands(bot: KikomiBot) -> None:
     @app_commands.guild_only()
     async def optout(interaction: discord.Interaction) -> None:
         bot.consent.set(interaction.guild_id, interaction.user.id, False)
+        session = bot.sessions.get(interaction.guild_id)
+        if session:
+            session.stop_hearing(interaction.user.id)  # including what they're in the middle of saying
         await interaction.response.send_message("Done, I won't listen to you any more.", ephemeral=True)
 
     @tree.command(description="Choose when the bot answers in voice")
@@ -360,9 +443,11 @@ def _register_commands(bot: KikomiBot) -> None:
             return
         session = bot.session(interaction.guild)  # only this server changes
         session.update(character=name)
+        # Answer first: Discord only waits three seconds, and changing the nickname can take longer.
+        await interaction.response.send_message(f"Now playing **{session.character.name}**. Conversation cleared.")
         note = await session.sync_nickname()
-        text = f"Now playing **{session.character.name}**. Conversation cleared."
-        await interaction.response.send_message(f"{text}\n{note}" if note else text)
+        if note:
+            await interaction.followup.send(note, ephemeral=True)
         if session.connected and session.character.greeting:
             await session.speak(session.character.greeting)
 
@@ -457,13 +542,13 @@ def _register_commands(bot: KikomiBot) -> None:
     @app_commands.guild_only()
     async def status(interaction: discord.Interaction) -> None:
         session = bot.session(interaction.guild)
-        if bot.cfg["privacy"]["require_opt_in"]:
-            if bot.consent.allowed(interaction.guild_id, interaction.user.id):
-                you = "You've opted in, so I can hear you."
-            else:
-                you = "You haven't opted in, so I can't hear you. Run /optin if you'd like to talk."
+        ask_first = bot.cfg["privacy"]["require_opt_in"]
+        if bot.consent.allowed(interaction.guild_id, interaction.user.id):
+            you = ("You've opted in, so I can hear you." if ask_first else
+                   "I can hear you, like everyone in the channel who hasn't opted out. Run /optout if you'd rather not.")
         else:
-            you = "Opt-in is switched off on this bot, so I hear everyone in the channel."
+            you = "You haven't opted in" if ask_first else "You've opted out"
+            you += ", so I can't hear you. Run /optin if you'd like to talk."
         lines = [
             summary(session),
             f"**Voice channel:** {session.vc.channel.mention if session.connected else 'not in one'}",

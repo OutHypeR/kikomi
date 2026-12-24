@@ -11,11 +11,14 @@ license = "AGPL-3.0-or-later"
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "discord.py[voice]==2.7.1",
+    # Decrypts voice. discord.py 2.7.1 can't use 0.2 yet: voice goes silent once people join or leave.
+    "davey>=0.1.6,<0.2",
     "discord-ext-voice-recv==0.5.2a179",
     "faster-whisper>=1.2",
     "anthropic>=1.8",
     "openai>=1.50",
-    "edge-tts>=7.0",
+    # Microsoft's voice service now refuses older versions (such as 7.2.8).
+    "edge-tts>=7.4.2",
     "numpy>=1.26",
     "PyYAML>=6.0",
     "python-dotenv>=1.0",

@@ -15,9 +15,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# The languages offered in /setup (Discord menus hold at most 25 choices). The
-# codes are the ones the speech recogniser uses. Any of its ~99 languages can
-# also be set in config.yaml.
+# The languages offered in /setup. The codes are the ones the speech recogniser
+# uses. Any of its ~99 languages can also be set in config.yaml, and is then
+# offered in /setup too.
 COMMON_LANGUAGES: Dict[str, str] = {
     "en": "English", "zh": "Chinese", "ja": "Japanese", "ko": "Korean", "es": "Spanish",
     "fr": "French", "de": "German", "pt": "Portuguese", "it": "Italian", "ru": "Russian",
@@ -26,9 +26,38 @@ COMMON_LANGUAGES: Dict[str, str] = {
     "nl": "Dutch", "sv": "Swedish", "uk": "Ukrainian", "el": "Greek", "he": "Hebrew",
 }
 
+OTHER_LANGUAGES: Dict[str, str] = {
+    "af": "Afrikaans", "am": "Amharic", "as": "Assamese", "az": "Azerbaijani", "ba": "Bashkir",
+    "be": "Belarusian", "bg": "Bulgarian", "bn": "Bengali", "bo": "Tibetan", "br": "Breton",
+    "bs": "Bosnian", "ca": "Catalan", "cs": "Czech", "cy": "Welsh", "da": "Danish",
+    "et": "Estonian", "eu": "Basque", "fa": "Persian", "fi": "Finnish", "fo": "Faroese",
+    "gl": "Galician", "gu": "Gujarati", "ha": "Hausa", "haw": "Hawaiian", "hr": "Croatian",
+    "ht": "Haitian Creole", "hu": "Hungarian", "hy": "Armenian", "is": "Icelandic", "jw": "Javanese",
+    "ka": "Georgian", "kk": "Kazakh", "km": "Khmer", "kn": "Kannada", "la": "Latin",
+    "lb": "Luxembourgish", "ln": "Lingala", "lo": "Lao", "lt": "Lithuanian", "lv": "Latvian",
+    "mg": "Malagasy", "mi": "Maori", "mk": "Macedonian", "ml": "Malayalam", "mn": "Mongolian",
+    "mr": "Marathi", "mt": "Maltese", "my": "Burmese", "ne": "Nepali", "nn": "Norwegian Nynorsk",
+    "no": "Norwegian", "oc": "Occitan", "pa": "Punjabi", "ps": "Pashto", "ro": "Romanian",
+    "sa": "Sanskrit", "sd": "Sindhi", "si": "Sinhala", "sk": "Slovak", "sl": "Slovenian",
+    "sn": "Shona", "so": "Somali", "sq": "Albanian", "sr": "Serbian", "su": "Sundanese",
+    "sw": "Swahili", "te": "Telugu", "tg": "Tajik", "tk": "Turkmen", "tt": "Tatar",
+    "ur": "Urdu", "uz": "Uzbek", "yi": "Yiddish", "yo": "Yoruba", "yue": "Cantonese",
+}
+
 
 def language_name(code: str) -> str:
-    return COMMON_LANGUAGES.get(code, code)
+    return COMMON_LANGUAGES.get(code) or OTHER_LANGUAGES.get(code, code)
+
+
+def menu_languages(chosen: List[str], limit: int = 25) -> List[str]:
+    """The languages to offer in the /setup menu: the ones already ``chosen``,
+    and as many of the common ones as fit (Discord allows 25 in a menu)."""
+    others = [code for code in dict.fromkeys(chosen) if code not in COMMON_LANGUAGES]
+    common = list(COMMON_LANGUAGES)
+    for code in reversed(COMMON_LANGUAGES):
+        if len(common) + len(others) > limit and code not in chosen:
+            common.remove(code)
+    return (common + others)[:limit]
 
 
 @dataclass
